@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="hr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Jednostavna 2D igrica</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(1000px 600px at 50% 30%, #1f2937, #0b1220);
+      color: #e5e7eb; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, 'Helvetica Neue', Arial, 'Noto Sans', 'Apple Color Emoji', 'Segoe UI Emoji';
+    }
+    .game-wrapper { position: relative; width: 800px; height: 450px; }
+    canvas {
+      background: #0d1424;
+      border: 2px solid #334155; border-radius: 12px; box-shadow: 0 12px 24px rgba(0,0,0,0.35), inset 0 0 80px rgba(255,255,255,0.02);
+      width: 800px; height: 450px;
+      display: block;
+    }
+    .hud { position: absolute; top: 10px; left: 14px; font-weight: 700; font-size: 18px; text-shadow: 0 1px 0 rgba(0,0,0,0.5);}    
+    .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(0,0,0,0.55); border-radius: 12px; opacity: 0; pointer-events: none; transition: opacity .25s ease; }
+    .overlay.show { opacity: 1; pointer-events: auto; }
+    .overlay h1 { margin: 0 0 12px; font-size: 36px; }
+    .btn { background: #2563eb; color: white; border: none; border-radius: 10px; padding: 10px 16px; font-size: 16px; cursor: pointer; box-shadow: 0 4px 0 #1e40af; transition: transform .05s ease; }
+    .btn:active { transform: translateY(1px); box-shadow: 0 3px 0 #1e40af; }
+    .help { position: absolute; bottom: 8px; left: 14px; opacity: 0.8; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="game-wrapper">
+    <canvas id="game" width="800" height="450" aria-label="Igrica"></canvas>
+    <div class="hud">Rezultat: <span id="scoreValue">0</span></div>
+    <div id="overlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="gameOverTitle">
+      <h1 id="gameOverTitle">Game Over</h1>
+      <p style="margin: 0 0 16px;">Rezultat: <span id="finalScore">0</span></p>
+      <button id="restartBtn" class="btn">Restart</button>
+    </div>
+    <div class="help">Strelice: kretanje • Skupljaj žute krugove • Izbjegavaj crvene prepreke</div>
+  </div>
+
+  <script>
+    // "Strogi" način rada radi ranijeg hvatanja grešaka
+    'use strict';
+
+    // --- Postavljanje platna (canvas) ---
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // --- Globalno stanje igre ---
+    const gameState = {
+      isRunning: false,
+      score: 0,
+      speed: 180,                 // brzina svijeta u px/s
+      timeSinceObstacle: 0,       // ms od zadnje prepreke
+      timeSinceCoin: 0,           // ms od zadnjeg kruga
+      obstacleSpawnEvery: 1100,   // generisati prepreku svakih ~1100ms (početno)
+      coinSpawnEvery: 900,        // generisati krug svakih ~900ms (početno)
+    };
+
+    // --- Igrač (plavi kvadrat) ---
+    const player = {
+      x: 60,
+      y: canvas.height / 2 - 15,
+      width: 30,
+      height: 30,
+      color: '#3b82f6', // plava
+      speed: 260,        // px/s kretanje
+    };
+
+    // Tasteri
+    const keysPressed = { ArrowUp: false, ArrowDown: false, ArrowLeft: false, ArrowRight: false };
+
+    // --- Entiteti ---
+    const obstacles = []; // crvene prepreke (pravougaonici)
+    const coins = [];     // žuti krugovi (kolektibili)
+
+    // --- Pomoćne funkcije ---
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value));
+    }
+
+    function rectsIntersect(a, b) {
+      return a.x < b.x + b.width &&
+             a.x + a.width > b.x &&
+             a.y < b.y + b.height &&
+             a.y + a.height > b.y;
+    }
+
+    // Kolizija kruga i pravougaonika
+    function circleRectIntersect(circle, rect) {
+      const closestX = clamp(circle.x, rect.x, rect.x + rect.width);
+      const closestY = clamp(circle.y, rect.y, rect.y + rect.height);
+      const dx = circle.x - closestX;
+      const dy = circle.y - closestY;
+      return (dx * dx + dy * dy) <= circle.radius * circle.radius;
+    }
+
+    // --- Generisanje prepreka i krugova ---
+    function spawnObstacle() {
+      const height = 20 + Math.random() * 80; // 20-100 px visina
+      const y = Math.random() * (canvas.height - height);
+      const width = 20 + Math.random() * 25; // 20-45 px širina
+      obstacles.push({
+        x: canvas.width + 10,
+        y,
+        width,
+        height,
+        color: '#ef4444', // crvena
+      });
+    }
+
+    function spawnCoin() {
+      const radius = 8 + Math.random() * 6; // 8-14 px
+      const y = 20 + Math.random() * (canvas.height - 40);
+      coins.push({
+        x: canvas.width + 20,
+        y,
+        radius,
+        color: '#facc15', // žuta
+        wobblePhase: Math.random() * Math.PI * 2, // za blago njihanje
+      });
+    }
+
+    // --- Iscrtavanje ---
+    function drawBackground() {
+      // Suptilna mreža radi osjećaja dubine
+      ctx.save();
+      ctx.globalAlpha = 0.15;
+      ctx.strokeStyle = '#1f2a44';
+      ctx.lineWidth = 1;
+      const step = 25;
+      for (let x = (Date.now() * 0.04) % step; x < canvas.width; x += step) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 0; y < canvas.height; y += step) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(canvas.width, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawPlayer() {
+      ctx.fillStyle = player.color;
+      ctx.fillRect(Math.round(player.x), Math.round(player.y), player.width, player.height);
+    }
+
+    function drawObstacles() {
+      ctx.fillStyle = '#ef4444';
+      for (const o of obstacles) {
+        ctx.fillRect(Math.round(o.x), Math.round(o.y), o.width, o.height);
+      }
+    }
+
+    function drawCoins(time) {
+      for (const c of coins) {
+        const pulsing = 0.9 + 0.1 * Math.sin(time * 0.006 + c.wobblePhase);
+        const r = c.radius * pulsing;
+        ctx.beginPath();
+        ctx.arc(Math.round(c.x), Math.round(c.y), r, 0, Math.PI * 2);
+        ctx.fillStyle = '#facc15';
+        ctx.fill();
+        // Mali odsjaj
+        ctx.beginPath();
+        ctx.arc(Math.round(c.x - r * 0.35), Math.round(c.y - r * 0.35), r * 0.25, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.fill();
+      }
+    }
+
+    // --- Ažuriranja ---
+    function updatePlayer(dt) {
+      let dx = 0, dy = 0;
+      if (keysPressed.ArrowUp) dy -= 1;
+      if (keysPressed.ArrowDown) dy += 1;
+      if (keysPressed.ArrowLeft) dx -= 1;
+      if (keysPressed.ArrowRight) dx += 1;
+
+      // Normalizacija dijagonalnog kretanja
+      if (dx !== 0 && dy !== 0) {
+        const inv = 1 / Math.sqrt(2);
+        dx *= inv; dy *= inv;
+      }
+
+      player.x += dx * player.speed * dt;
+      player.y += dy * player.speed * dt;
+
+      // Ograniči unutar platna
+      player.x = clamp(player.x, 0, canvas.width - player.width);
+      player.y = clamp(player.y, 0, canvas.height - player.height);
+    }
+
+    function updateWorld(dt, timeMs) {
+      // Blago ubrzavanje uz rezultat
+      const speedMultiplier = 1 + Math.min(gameState.score * 0.02, 1.5);
+      const worldSpeed = gameState.speed * speedMultiplier;
+
+      // Pomjeri prepreke
+      for (const o of obstacles) {
+        o.x -= worldSpeed * dt;
+      }
+      // Ukloni prepreke izvan ekrana
+      for (let i = obstacles.length - 1; i >= 0; i--) {
+        if (obstacles[i].x + obstacles[i].width < -50) obstacles.splice(i, 1);
+      }
+
+      // Pomjeri krugove uz blago njihanje
+      for (const c of coins) {
+        c.x -= worldSpeed * dt;
+        c.y += Math.sin((timeMs * 0.006) + c.wobblePhase) * 10 * dt;
+      }
+      // Ukloni krugove izvan ekrana
+      for (let i = coins.length - 1; i >= 0; i--) {
+        if (coins[i].x + coins[i].radius < -50) coins.splice(i, 1);
+      }
+
+      // Logika generisanja
+      gameState.timeSinceObstacle += dt * 1000;
+      gameState.timeSinceCoin += dt * 1000;
+
+      if (gameState.timeSinceObstacle >= gameState.obstacleSpawnEvery) {
+        spawnObstacle();
+        gameState.timeSinceObstacle = 0;
+        // Skraćuj interval kako raste rezultat
+        gameState.obstacleSpawnEvery = Math.max(550, 1100 - gameState.score * 20);
+      }
+      if (gameState.timeSinceCoin >= gameState.coinSpawnEvery) {
+        spawnCoin();
+        gameState.timeSinceCoin = 0;
+        gameState.coinSpawnEvery = Math.max(500, 950 - gameState.score * 18);
+      }
+    }
+
+    function checkCollisions() {
+      // Sudar s preprekom -> Game Over
+      for (const o of obstacles) {
+        if (rectsIntersect(player, o)) {
+          endGame();
+          return;
+        }
+      }
+      // Skupljanje krugova
+      for (let i = coins.length - 1; i >= 0; i--) {
+        const c = coins[i];
+        if (circleRectIntersect({ x: c.x, y: c.y, radius: c.radius }, player)) {
+          coins.splice(i, 1);
+          gameState.score += 1;
+          updateScoreHud();
+        }
+      }
+    }
+
+    // --- HUD i overlay ---
+    const scoreValueEl = document.getElementById('scoreValue');
+    const overlayEl = document.getElementById('overlay');
+    const finalScoreEl = document.getElementById('finalScore');
+    const restartBtn = document.getElementById('restartBtn');
+
+    function updateScoreHud() {
+      scoreValueEl.textContent = String(gameState.score);
+    }
+
+    function showGameOver() {
+      finalScoreEl.textContent = String(gameState.score);
+      overlayEl.classList.add('show');
+    }
+
+    function hideGameOver() {
+      overlayEl.classList.remove('show');
+    }
+
+    // --- Glavna petlja ---
+    let lastTimestamp = performance.now();
+    function gameLoop(now) {
+      if (!gameState.isRunning) return;
+
+      const dt = Math.min((now - lastTimestamp) / 1000, 0.033); // clamp na 33ms
+      lastTimestamp = now;
+
+      // Update
+      updatePlayer(dt);
+      updateWorld(dt, now);
+      checkCollisions();
+
+      // Crtanje
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackground();
+      drawObstacles();
+      drawCoins(now);
+      drawPlayer();
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    // --- Ulaz (tastatura) ---
+    window.addEventListener('keydown', (e) => {
+      if (e.key in keysPressed) {
+        keysPressed[e.key] = true;
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.key in keysPressed) {
+        keysPressed[e.key] = false;
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    restartBtn.addEventListener('click', () => {
+      restartGame();
+    });
+
+    // --- Kontrola igre ---
+    function startGame() {
+      gameState.isRunning = true;
+      lastTimestamp = performance.now();
+      requestAnimationFrame(gameLoop);
+    }
+
+    function endGame() {
+      gameState.isRunning = false;
+      showGameOver();
+    }
+
+    function restartGame() {
+      // Resetuj stanje i entitete
+      gameState.score = 0;
+      updateScoreHud();
+      gameState.speed = 180;
+      gameState.timeSinceObstacle = 0;
+      gameState.timeSinceCoin = 0;
+      gameState.obstacleSpawnEvery = 1100;
+      gameState.coinSpawnEvery = 900;
+      player.x = 60; player.y = canvas.height / 2 - player.height / 2;
+      obstacles.length = 0; coins.length = 0;
+      hideGameOver();
+      startGame();
+    }
+
+    // --- Start ---
+    restartGame();
+  </script>
+</body>
+</html>
